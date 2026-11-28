@@ -1,0 +1,19 @@
+:name: LUTOS functional emulation
+:description: VexRiscv + LUTX (golden-model peripheral) running the LUTOS kernel
+
+# Platform is generated from the LiteX SoC build:
+#   litex_json2renode build/sim/csr.json --auto-align auto > sim/renode/lutos.repl
+mach create "lutos"
+machine LoadPlatformDescription @sim/renode/lutos.repl
+
+# LUTX bridges to the external CPython server (start it first):
+#   python -m sim.renode.lutx_server
+# (the repl maps the LUTX CSR window to sim/renode/lutx_peripheral.py)
+
+showAnalyzer sysbus.uart
+
+# Load the kernel ELF once Phase 4 produces it:
+# sysbus LoadELF @build/kernel/lutos.elf
+# cpu PC `sysbus GetSymbolAddress "_start"`
+
+echo "LUTOS platform loaded. Load the kernel ELF, then 'start'."
