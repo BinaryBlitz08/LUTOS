@@ -1,0 +1,964 @@
+\documentclass[11pt]{article}
+
+% ---------------------------------------------------------------------------
+% LUTOS: A Learning-Aware Operating System for On-FPGA LUT-Network
+% Training and Inference.
+%
+% Figures: this file uses \includegraphics from the ./figures/ folder.
+% Upload the whole figures/ directory (PDFs) alongside this .tex in Overleaf.
+% Regenerate the figures with:  python -m eval.make_report_figures
+% ---------------------------------------------------------------------------
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,
+            urlcolor=blue!55!black}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,shapes.geometric,calc}
+
+% --- palette ---------------------------------------------------------------
+\definecolor{kern}{HTML}{2C6E9B}
+\definecolor{accel}{HTML}{B5522E}
+\definecolor{hw}{HTML}{3E7D4F}
+\definecolor{mem}{HTML}{7A5BA6}
+\definecolor{soft}{HTML}{C9A227}
+\definecolor{lgrey}{HTML}{EDEDED}
+
+% --- reusable tikz styles --------------------------------------------------
+\tikzset{
+  layerbox/.style={rounded corners=2pt, draw=black!60, thick, align=center,
+                   minimum height=9mm, inner sep=4pt, font=\small},
+  node2/.style={rounded corners=2pt, draw, thick, align=center, font=\footnotesize,
+                inner sep=3pt, minimum height=7mm},
+  state/.style={circle, draw=black!70, thick, align=center, font=\scriptsize,
+                minimum size=13mm, inner sep=1pt},
+  flow/.style={-{Stealth[length=2.2mm]}, thick},
+  dflow/.style={-{Stealth[length=2.2mm]}, thick, dashed},
+}
+
+\title{\textbf{LUTOS}\\[2pt]
+\large A Learning-Aware Operating System for On-FPGA\\
+LUT-Network Training and Inference}
+\author{Sai Gourav Sahoo}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+% ===========================================================================
+\begin{abstract}
+\noindent
+LUTOS is an operating system for a RISC-V soft-core FPGA system-on-chip (SoC)
+that treats neural models as \emph{first-class, versioned, preemptible kernel
+objects}. The models are \emph{LUT networks}: each neuron is a soft two-input
+lookup table whose trained parameters discretize directly into a four-bit truth
+table, so a trained neuron \emph{is} one FPGA lookup table and a trained model is
+a small set of truth tables. A custom accelerator, LUTX, trains these networks
+on-chip with fixed-point gradient descent and serves them as pure combinational
+logic. Because a deployed model is truth tables rather than a configuration
+bitstream, the kernel can swap a model into service with a DMA of a few
+kilobytes --- reconfiguration at \emph{memory speed} --- and can preempt training
+at layer boundaries to keep inference latency low. We describe in detail how a
+model becomes a kernel object, how the hardware and the OS interact across the
+memory-mapped control plane and shared-DRAM data plane of the FPGA, and how
+system calls, interrupts and I/O are handled in this setting. We argue why an
+FPGA with models-as-kernel-objects is advantageous over CPU and GPU training and
+serving for this class of model. On MNIST the discretized network reaches
+$93.9\%$ accuracy ($95.1\%$ relaxed) at a minimum inference latency of
+$\sim$$40$\,ns ($\sim$$100$\,M images/s, $\sim$$12000\times$ a software baseline),
+an inference cost of $1$ LUT6 and $0$ DSP per neuron, and a model hot-swap
+$\sim$$32\times$ faster than partial bitstream reconfiguration. All results are
+from cycle-accurate simulation and logic synthesis.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+\label{sec:intro}
+
+General-purpose operating systems were built around one premise: the unit of
+work is a \emph{program}, a stream of instructions that the CPU executes and the
+kernel schedules, isolates and pages. Machine-learning workloads strain this
+premise. A trained model is not naturally a stream of instructions; it is a large
+parameter tensor consumed by an opaque accelerator that the OS manages at arm's
+length through a driver, with little ability to preempt, version or migrate the
+computation at fine granularity.
+
+This report presents \textbf{LUTOS}, an operating system that takes the opposite
+stance: on an FPGA SoC it makes the \emph{trained model} the first-class citizen
+and manages it the way a conventional kernel manages a process. The enabling idea
+is the representation. LUTOS models are \emph{LUT networks} --- layers of soft
+two-input lookup-table neurons --- whose parameters discretize by a single sign
+test into four-bit truth tables. A deployed neuron is therefore exactly one FPGA
+lookup table, and swapping a model is a data transfer rather than a
+reconfiguration. This single property --- reconfiguration at memory speed --- is
+what lets the kernel treat models as cheap, swappable, preemptible objects.
+
+\paragraph{Contributions.}
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt]
+  \item \textbf{A learning-aware OS abstraction}: models are kernel objects with a
+  lifecycle (create, train, commit, serve, page) reached through system calls
+  (Sections~\ref{sec:object}--\ref{sec:osfund}).
+  \item \textbf{A detailed FPGA hardware/OS contract}: a memory-mapped control
+  plane and shared-DRAM data plane, with DMA, completion signalling and interrupt
+  handling (Section~\ref{sec:hwos}).
+  \item \textbf{A preemptible, learning-aware accelerator scheduler}, and
+  \emph{model paging} of logic overlays with LRU eviction
+  (Sections~\ref{sec:osfund}, \ref{sec:eval}).
+  \item \textbf{A full vertical implementation and evaluation}, from a bit-exact
+  fixed-point model through synthesizable RTL to a kernel booting on a PMP-enabled
+  VexRiscv core, with quantitative graphs (Section~\ref{sec:eval}).
+\end{enumerate}
+
+Sections~\ref{sec:fpga}--\ref{sec:why} give the FPGA background and the case
+against CPU/GPU; Sections~\ref{sec:bg}--\ref{sec:hwos} the model, architecture and
+hardware/OS contract; Section~\ref{sec:osfund} the OS fundamentals;
+Section~\ref{sec:novel} the novelty; and Sections~\ref{sec:eval}--\ref{sec:concl}
+the evaluation, limitations and conclusion.
+
+% ===========================================================================
+\section{FPGA Fundamentals and Background}
+\label{sec:fpga}
+
+To see why LUTOS is possible, one needs the substrate it runs on. A
+field-programmable gate array (FPGA) is a sea of configurable logic whose function
+is defined \emph{after} manufacture by a configuration memory.
+
+\paragraph{The fabric: LUTs, flip-flops, carry, DSP, BRAM.} The basic logic
+element is a \emph{lookup table} (LUT). A $k$-input LUT is a $2^k$-bit truth table
+with a $k$-bit address: it can realize \emph{any} Boolean function of its $k$
+inputs simply by storing that function's outputs in its configuration bits.
+Modern Xilinx 7-series devices use 6-input LUTs (LUT6). Each logic slice pairs
+LUTs with \emph{flip-flops} (state), dedicated \emph{carry} chains (fast
+addition), and the fabric also contains hardened \emph{DSP48} multiply-accumulate
+blocks (for arithmetic) and \emph{block RAMs} (BRAM, on-chip memory). A design is
+a placement of logic into these primitives plus a routing of the programmable
+interconnect between them. The target here, a Xilinx Artix-7 XC7A100T, offers
+$\sim$$63.4$k LUT6, $240$ DSP48 and $4.86$\,Mb of BRAM.
+
+\paragraph{The configuration bitstream.} The settings of every LUT, flip-flop,
+DSP, BRAM and routing switch are held in a configuration memory loaded at power-on
+from a \emph{bitstream} --- a device-specific binary produced by a full synthesis
+and place-and-route tool flow (hours of compute for a large design). Changing
+\emph{part} of the fabric at run time is possible through \emph{partial
+reconfiguration} (Dynamic Function eXchange), which streams a \emph{partial
+bitstream} into a reconfigurable region through an internal configuration access
+port (ICAP). A partial bitstream is tens to hundreds of kilobytes and takes
+hundreds of microseconds to milliseconds to load, and each variant must be
+built offline by the tools. This is powerful but far too slow and too offline to
+treat as a routine, schedulable operation --- the ``reconfiguration gap'' that
+LUTOS is designed around.
+
+\paragraph{Soft-core SoCs and overlays.} An FPGA can host a \emph{soft} CPU ---
+a processor described in HDL and mapped into the fabric. LUTOS uses
+\textbf{VexRiscv}~\cite{vexriscv}, a 32-bit RISC-V core (in its ``secure'' variant
+with physical memory protection), assembled into an SoC by the
+\textbf{LiteX}~\cite{litex} builder, which wires the CPU, memory and peripherals
+onto a \textbf{Wishbone} bus. A common way to avoid the reconfiguration gap is an
+\emph{overlay}: a fixed, synthesized datapath whose \emph{behaviour} is changed by
+writing data (not a bitstream) into its BRAMs. LUTOS's LUTX accelerator is exactly
+such an overlay --- the model's truth tables live in BRAM inside a fixed engine,
+so changing the model is a memory write.
+
+\paragraph{Why LUT networks fit FPGAs.} A two-input soft-LUT neuron, after
+training, is a four-entry truth table --- precisely what a fraction of one LUT6
+stores and evaluates in a single logic level. The model's native operation and the
+device's native primitive are the \emph{same object}. This exact correspondence
+(1 neuron $\leftrightarrow$ 1 LUT, $0$ multipliers for inference) is what makes
+inference almost free and makes a model small enough to stream as data. It is the
+hook on which the entire LUTOS abstraction hangs.
+
+% ===========================================================================
+\section{Why FPGA and Models as Kernel Objects (vs.\ CPU/GPU)}
+\label{sec:why}
+
+Training and serving a model can be done on a CPU, a GPU, or an FPGA. The choice
+is usually framed as raw throughput, where GPUs win. For this class of model and
+for an OS that wants to \emph{manage} models, the relevant axes are different:
+latency, determinism, preemptibility, energy, OS visibility, and the cost of
+deploying or swapping a model. Table~\ref{tab:cpugpu} compares them.
+
+\paragraph{CPU.} A CPU is maximally flexible but executes one (or a few)
+instruction streams sequentially, paying fetch/decode/retire overhead per
+operation. Bit-level LUT inference must be \emph{emulated} by packing bits into
+words and bit-slicing, so a single neuron costs many instructions; our software
+baseline is $\sim$$480\,\mu$s/image. The CPU is excellent for \emph{control} ---
+which is exactly the role it keeps in LUTOS --- but poor for the inner loop.
+
+\paragraph{GPU.} A GPU delivers enormous throughput via thousands of SIMT lanes
+and multiply-accumulate (tensor) units, and it is the right tool for \emph{bulk,
+offline training} of large dense models. For LUTOS's workload it is a poor fit on
+four counts. First, \emph{the datapath is wasted}: LUT networks are bit-logic with
+no multiplies, so the GPU's multipliers sit idle while bit operations are
+emulated. Second, \emph{latency}: a GPU inference pays kernel-launch and PCIe
+transfer overhead, giving microsecond-to-millisecond latencies dominated by
+dispatch, not compute --- against LUTX's $\sim$$40$\,ns. Third,
+\emph{preemptibility}: GPU kernels are coarse and historically not finely
+preemptible, so a long training kernel blocks a latency-critical inference.
+Fourth, \emph{OS visibility}: the GPU is an opaque device behind a driver and a
+command queue; the OS cannot see or schedule its internal state. Deploying a model
+means shipping weights across PCIe into an opaque runtime.
+
+\paragraph{FPGA with models as kernel objects.} The FPGA executes the model as a
+\emph{spatial} circuit: no instruction fetch, one logic level per layer,
+cycle-deterministic timing, and bit-logic realized natively in LUTs. Inference is
+$1$ LUT and $0$ DSP per neuron, so it is fast and extremely low energy. Crucially,
+because the model lives in on-chip BRAM on the \emph{same bus and address space}
+as the CPU, the OS can \emph{see} it, \emph{preempt} it at layer boundaries,
+\emph{version} it, and \emph{swap} it by DMA. The accelerator stops being an
+opaque coprocessor and becomes a managed, first-class resource. The honest
+trade-off is raw training throughput: a GPU trains faster in bulk. LUTOS targets
+the complementary regime --- low-latency, low-energy, deterministic \emph{serving}
+with \emph{on-chip learning offered as an OS service} --- where the FPGA and the
+kernel-object abstraction win.
+
+\begin{table}[t]
+\centering\small
+\caption{CPU vs.\ GPU vs.\ FPGA (LUTOS) for LUT-network training and serving.}
+\label{tab:cpugpu}
+\begin{tabular}{@{}p{3.1cm}p{3.1cm}p{3.1cm}p{3.6cm}@{}}
+\toprule
+\textbf{Axis} & \textbf{CPU} & \textbf{GPU} & \textbf{FPGA (LUTOS)}\\
+\midrule
+Execution model & sequential, fetch/decode & SIMT, many lanes & spatial dataflow logic\\
+Native operation & word arithmetic & multiply-accumulate & arbitrary bit-logic (LUTs)\\
+Bit-LUT inference & emulated (bit-slice) & multipliers wasted & \textbf{1 LUT, 0 DSP / neuron}\\
+Min.\ inference latency & $\mu$s--ms & $\mu$s + launch/PCIe & \textbf{$\sim$40\,ns} (hardwired)\\
+Fine-grained preemption & yes (threads) & coarse/limited & \textbf{yes} (layer/chunk)\\
+OS visibility of accel.\ & n/a & opaque driver/queue & \textbf{first-class, cycle-visible}\\
+Deploy / swap a model & load weights & weights over PCIe & \textbf{truth-table DMA ($\mu$s)}\\
+Timing determinism & moderate & low & \textbf{cycle-deterministic}\\
+Energy / inference & high & moderate--high & \textbf{very low}\\
+Training throughput & low & \textbf{highest} & moderate (DSP-bound)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ===========================================================================
+\section{LUT Networks and the Reconfiguration Gap}
+\label{sec:bg}
+
+A two-input soft-LUT neuron holds four parameters $w_{00},w_{01},w_{10},w_{11}$.
+Their sigmoids $q_{ij}=\sigma(w_{ij})$ are corner probabilities; for inputs
+$a,b\in[0,1]$ the relaxed output is the bilinear interpolation
+\begin{equation}
+y \;=\; q_{00}(1{-}a)(1{-}b) + q_{01}(1{-}a)b + q_{10}\,a(1{-}b) + q_{11}\,ab,
+\label{eq:bilinear}
+\end{equation}
+computed as two nested linear interpolations (three multiply-adds). After
+training, the sign test $T_{ij}=\mathbf{1}[w_{ij}\ge 0]$ yields a four-bit truth
+table, evaluated for binary inputs by table index $(a\!\ll\!1)\,|\,b$
+(Figure~\ref{fig:neuron}). Inter-layer wiring is a fixed sparse two-in pattern
+from a seed. This differentiable route to Boolean logic follows work on
+logic-gate and lookup-table networks~\cite{logicnets,lutnet,dwn}. The last layer
+is split into per-class groups whose activations are summed (a temperature-scaled
+popcount at inference) to produce class scores.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=5mm]
+  \node[node2, fill=soft!20] (a) {input $a$};
+  \node[node2, fill=soft!20, below=3mm of a] (b) {input $b$};
+  \node[node2, fill=accel!15, right=12mm of $(a)!0.5!(b)$, minimum height=16mm,
+        text width=28mm] (interp)
+        {$q_{ij}=\sigma(\beta w_{ij})$\\[1pt]bilinear interp.\\(Eq.~\ref{eq:bilinear})};
+  \node[node2, fill=accel!15, right=10mm of interp, text width=20mm] (y)
+        {relaxed $y\in[0,1]$\\(training)};
+  \node[node2, fill=hw!20, below=8mm of y, text width=26mm] (tt)
+        {truth table\\$T_{ij}=\mathbf{1}[w_{ij}\!\ge\!0]$\\$\Rightarrow$ 1 LUT6};
+  \node[node2, fill=hw!20, right=10mm of tt, text width=18mm] (bit)
+        {output bit\\(inference)};
+  \draw[flow] (a) -- (interp); \draw[flow] (b) -- (interp);
+  \draw[flow] (interp) -- (y);
+  \draw[flow] (interp.south) |- node[pos=0.75,below,font=\scriptsize]{discretize} (tt);
+  \draw[flow] (tt) -- (bit);
+\end{tikzpicture}
+\caption{A neuron has two lives: a differentiable bilinear interpolation during
+training, and a four-bit truth table (one FPGA LUT, $0$ DSP) for inference.}
+\label{fig:neuron}
+\end{figure}
+
+\paragraph{The reconfiguration gap, restated.} As Section~\ref{sec:fpga}
+explained, changing fabric function via a partial bitstream through ICAP costs
+$100\,\mu$s--ms and an offline tool flow. LUTOS keeps the reconfigurable part of a
+model in BRAM-backed truth tables inside a fixed overlay, so changing the model is
+a DMA of a few kilobytes. Quantifying this gap (Section~\ref{sec:eval},
+Figure~\ref{fig:deploy}) is what justifies treating models as swappable,
+pageable objects.
+
+% ===========================================================================
+\section{System Architecture}
+\label{sec:arch}
+
+LUTOS is a vertical stack (Figure~\ref{fig:stack}), each layer verified against
+the one below. A float PyTorch model fixes the accuracy ceiling; a bit-exact
+fixed-point ``golden'' model is the arithmetic contract the hardware must
+reproduce (gradients match autograd at cosine $0.9999$--$1.0000$). The LUTX
+accelerator implements that contract in synthesizable Verilog: processing
+elements (sigmoid ROM, relaxed forward, backward, SGD+momentum update, binary
+inference) feed layer engines with BRAM banks, a sequencer and a scatter-add
+gradient path, wrapped by two DMA/CSR tops (inference and training). LUTX is a
+LiteX peripheral on a VexRiscv SoC over Wishbone; the system boots and runs
+end-to-end in \texttt{litex\_sim} (Verilator). Atop the secure core runs the
+LUTOS kernel.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\footnotesize,
+    biarrow/.style={{Stealth[length=2mm]}-{Stealth[length=2mm]}, thick}]
+  \node[layerbox, fill=soft!25, text width=12cm] (app)
+    {\textbf{Workload}: kernel tasks (inference server, trainer), demos};
+  \node[layerbox, fill=kern!20, text width=12cm, below=4mm of app] (kern)
+    {\textbf{LUTOS kernel}: model manager $\cdot$ syscalls/traps $\cdot$
+     round-robin scheduler $\cdot$ accelerator scheduler (preemption +
+     learning-aware) $\cdot$ model paging $\cdot$ PMP isolation $\cdot$ UART telemetry};
+  \node[layerbox, fill=kern!10, text width=12cm, below=4mm of kern] (drv)
+    {\textbf{HAL / drivers}: LUTX infer \& train drivers $\cdot$ CSR/MMIO $\cdot$
+     DMA setup $\cdot$ timer};
+  % --- CPU and LUTX side by side, 4.6 cm each -> 2.8 cm gap between them ---
+  \node[layerbox, fill=hw!18, text width=4.6cm, minimum height=16mm,
+        below=14mm of drv.south west, anchor=north west] (cpu)
+    {\textbf{VexRiscv}\\(M-mode, PMP)\\LiteX Wishbone bus};
+  \node[layerbox, fill=accel!18, text width=4.6cm, minimum height=16mm,
+        below=14mm of drv.south east, anchor=north east] (lutx)
+    {\textbf{LUTX accelerator}\\infer/train tops $\cdot$ PE array\\$\cdot$ BRAM $\cdot$ DMA};
+  \node[layerbox, fill=mem!18, text width=12cm, below=14mm of cpu.south west,
+        anchor=north west] (dram)
+    {\textbf{DRAM}: model descriptors $\cdot$ parameters/momentum $\cdot$
+     overlay truth tables $\cdot$ task stacks $\cdot$ telemetry buffers};
+  % vertical kernel stack
+  \draw[flow] (app) -- (kern);
+  \draw[flow] (kern) -- (drv);
+  % HAL down into CPU and LUTX
+  \draw[flow] (drv.south -| cpu) -- (cpu.north);
+  \draw[flow] (drv.south -| lutx) -- (lutx.north);
+  % Wishbone link between CPU and LUTX (label on a white patch over the arrow)
+  \draw[biarrow] (cpu.east) -- (lutx.west);
+  \node[fill=white, inner sep=1.5pt, font=\scriptsize]
+        at ($(cpu.east)!0.5!(lutx.west)$) {Wishbone (CSR)};
+  % CPU/LUTX down to DRAM
+  \draw[biarrow] (cpu.south) -- (cpu.south |- dram.north)
+        node[midway, right=1pt, font=\scriptsize]{bus};
+  \draw[biarrow] (lutx.south) -- (lutx.south |- dram.north)
+        node[midway, right=1pt, font=\scriptsize]{DMA};
+\end{tikzpicture}
+\caption{The LUTOS stack. The CPU runs the kernel and issues control over CSRs;
+LUTX streams models and gradients to/from DRAM by DMA.}
+\label{fig:stack}
+\end{figure}
+
+% ===========================================================================
+\section{The Model as a Kernel Object}
+\label{sec:object}
+
+The central abstraction is the \emph{model object}: the kernel analogue of a
+process control block, but for a trainable model. It is what the model manager
+creates, the scheduler schedules, the pager pages, and system calls operate on.
+
+\paragraph{Anatomy.} A model object is a descriptor in a reserved DRAM arena plus
+an in-kernel table entry. Its fields name everything needed to train, commit,
+page and serve the model:
+
+\begin{verbatim}
+    struct model {
+      u32 id;                 /* kernel handle                              */
+      u32 state;              /* CREATED | TRAINING | SERVING | PAGED_OUT   */
+      u32 version;            /* current committed version number (v_k)     */
+      u32 num_layers;
+      u32 layer_width[LMAX];
+      u32 wiring_ptr;         /* DRAM: fixed per-layer 2-in connectivity    */
+      u32 param_ptr, mom_ptr; /* DRAM: Q4.12 parameters + SGD momentum      */
+      u32 tt_ptr;             /* DRAM: discretized 4-bit truth tables (v_k) */
+      u32 slot;               /* overlay slot if resident, else -1          */
+      u32 acc_q;              /* last validation accuracy (fixed point)     */
+      u32 last_use;           /* tick of last serve -> LRU for paging        */
+    };
+\end{verbatim}
+
+The \emph{training state} (\texttt{param\_ptr}, \texttt{mom\_ptr}) and the
+\emph{deployable state} (\texttt{tt\_ptr}) are distinct: training evolves the
+parameters; a commit snapshots them into immutable truth tables.
+
+\paragraph{How a model becomes a kernel object.}
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Create.} \texttt{model\_create()} allocates a descriptor in the
+  DRAM arena, initializes wiring and parameters, registers the object in the
+  kernel's model table, and sets state \textsc{created}. The model now has a
+  handle and is a schedulable entity --- not a file, not a driver argument.
+  \item \textbf{Train.} The accelerator scheduler advances the object chunk by
+  chunk (one layer's backward + update per chunk), mutating \texttt{param\_ptr}
+  and \texttt{mom\_ptr} in place; state is \textsc{training}.
+  \item \textbf{Commit.} On an accuracy improvement, \texttt{model\_commit()}
+  discretizes the current parameters ($T_{ij}=\mathbf{1}[w_{ij}\!\ge\!0]$) into a
+  new, \emph{immutable} truth-table set, bumps \texttt{version}, points
+  \texttt{tt\_ptr} at it, and sets state \textsc{serving}. Old versions remain
+  valid for in-flight inferences.
+  \item \textbf{Serve.} \texttt{model\_serve()} binds the committed version to a
+  LUTX inference op (paging it into an overlay slot if needed) and returns a
+  prediction.
+\end{enumerate}
+
+\paragraph{Why versioning matters.} Because a commit publishes an immutable
+version while training continues on the mutable parameters, \emph{serving and
+training are safely concurrent}: inference always runs a finished version $v_k$
+while $v_{k+1}$ trains. This is the kernel-managed analogue of copy-on-write
+snapshots, and it is what the learning-aware scheduler exploits to raise served
+accuracy mid-run (Section~\ref{sec:osfund}). The object's lifecycle is shown in
+Figure~\ref{fig:lifecycle}.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize, node distance=16mm]
+  \node[state, fill=soft!20] (c) {CREATED};
+  \node[state, fill=accel!20, right=of c] (t) {TRAINING};
+  \node[state, fill=hw!20, right=of t] (s) {SERVING\\(v$k$)};
+  \node[state, fill=mem!20, right=of s] (p) {PAGED\\OUT};
+  \draw[flow] (c) -- (t);
+  \draw[flow] (t.north) to[out=120,in=60,looseness=6] node[above,font=\scriptsize]{chunk} (t.north);
+  \draw[flow] (t) -- node[above]{commit v$k$} (s);
+  \draw[flow] (s) to[bend left=20] node[above]{keep training} (t);
+  \draw[flow] (s) to[bend left=18] node[above]{evict (LRU)} (p);
+  \draw[flow] (p) to[bend left=18] node[below]{page in (DMA)} (s);
+\end{tikzpicture}
+\caption{Model-object lifecycle. Commits publish immutable versions; paging moves
+versions between logic overlay and DRAM.}
+\label{fig:lifecycle}
+\end{figure}
+
+% ===========================================================================
+\section{Hardware--OS Interaction on the FPGA}
+\label{sec:hwos}
+
+Because LUTOS runs on an FPGA SoC, the OS and the accelerator share one chip, one
+bus and one address space --- a far tighter coupling than a CPU driving a GPU over
+PCIe. LUTX is a \emph{memory-mapped device} with two planes: a narrow
+\emph{control plane} (CSRs the CPU reads/writes) and a wide \emph{data plane}
+(DMA to/from shared DRAM).
+
+\paragraph{Control plane: CSRs / MMIO.} LUTX exposes a bank of control/status
+registers at a fixed address window (Table~\ref{tab:csr}). The CPU configures an
+operation by writing a \emph{model-descriptor pointer} and control bits, then
+setting a \texttt{start} bit; it observes progress by reading \texttt{STATUS}.
+These are ordinary loads/stores to device memory (MMIO) on the Wishbone bus ---
+no driver stack, no command ring.
+
+\begin{table}[h]
+\centering\small
+\caption{Representative LUTX CSR (MMIO) map, at the device window
+\texttt{0xF000\_1000}.}
+\label{tab:csr}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Offset} & \textbf{Register} & \textbf{Dir} & \textbf{Meaning}\\
+\midrule
+\texttt{0x00} & \texttt{CTRL}      & W   & \texttt{start}, mode (infer / train)\\
+\texttt{0x04} & \texttt{STATUS}    & R   & \texttt{busy}, \texttt{done}\\
+\texttt{0x08} & \texttt{DESC\_PTR} & W   & DRAM address of the model descriptor\\
+\texttt{0x0C} & \texttt{IO\_PTR}   & W   & DRAM address of input / result buffer\\
+\texttt{0x10} & \texttt{IRQ}       & R/W & interrupt enable / pending (\texttt{done})\\
+\texttt{0x14} & \texttt{HYPER}     & W   & training: \texttt{lr\_q}, \texttt{mom\_q}, chunk bound\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Data plane: DMA over shared DRAM.} LUTX is itself a bus master. On
+\texttt{start} it DMAs the descriptor, the per-layer wiring and the truth tables
+(for inference) or parameters/gradients (for training) from DRAM into its BRAM
+banks, computes, and DMAs results back --- the CPU never touches the inner loop.
+Both the CPU and LUTX see the \emph{same} physical DRAM, so handing a model to the
+accelerator is just passing a pointer, and a model swap is a BRAM refill. This
+shared-memory, same-bus coupling is the structural reason the OS can manage the
+accelerator at fine grain.
+
+\paragraph{Completion: polling and interrupts.} When an operation finishes, LUTX
+sets \texttt{STATUS.done} and raises an interrupt line into the VexRiscv interrupt
+controller. The kernel can either \emph{poll} \texttt{done} (used in simulation
+for determinism) or take the \emph{interrupt}, which vectors through the same trap
+handler as system calls (Section~\ref{sec:osfund}) and wakes the waiting task. The
+chunked training loop checks for a pending inference request at each
+\texttt{done}, which is where preemption is injected. Figure~\ref{fig:seq} traces
+one serve operation across the CPU, LUTX and DRAM.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\footnotesize]
+  % lifelines
+  \foreach \x/\name in {0/CPU (kernel), 5/LUTX, 9.5/DRAM}{
+    \node[font=\footnotesize\bfseries] at (\x,0.4) {\name};
+    \draw[dashed, black!50] (\x,0) -- (\x,-6.6);
+  }
+  % activation on LUTX
+  \fill[accel!15] (4.8,-1.0) rectangle (5.2,-4.6);
+  % messages
+  \draw[flow] (0,-0.8)  -- node[above,font=\scriptsize]{write DESC\_PTR, start (CSR)} (5,-0.8);
+  \draw[flow] (5,-1.4)  -- node[above,font=\scriptsize]{DMA read: descriptor, wiring, truth tables} (9.5,-1.4);
+  \draw[dflow] (9.5,-2.0) -- node[below,font=\scriptsize]{data} (5,-2.0);
+  \draw[flow] (5.25,-2.6) to[out=30,in=-30,looseness=6]
+        node[right,font=\scriptsize]{sweep layers (1 logic level / layer)} (5.25,-3.4);
+  \draw[flow] (5,-4.0)  -- node[above,font=\scriptsize]{DMA write: predicted class} (9.5,-4.0);
+  \draw[flow] (5,-4.8)  -- node[above,font=\scriptsize]{set done / raise IRQ} (0,-4.8);
+  \draw[flow] (0,-5.4) to[out=-30,in=30,looseness=6]
+        node[left,font=\scriptsize]{poll/IRQ $\to$ read result} (0,-6.2);
+\end{tikzpicture}
+\caption{One inference across the hardware/OS boundary. The CPU issues a pointer
+and a \texttt{start} over CSRs (control plane); LUTX moves data over DMA (data
+plane) and signals completion by \texttt{done}/IRQ.}
+\label{fig:seq}
+\end{figure}
+
+\paragraph{Contrast with a GPU.} A GPU sits behind a vendor driver and a
+command queue, moves data over PCIe, and exposes no coherent, cycle-level view of
+its internal state to the OS. Here the ``device'' is on the CPU's own bus and
+memory; control is a register write, data is a shared pointer, completion is an
+interrupt line, and every cost is cycle-visible to the kernel. That is precisely
+what makes models schedulable, preemptible, and pageable as OS objects.
+
+% ===========================================================================
+\section{Operating-System Fundamentals in LUTOS}
+\label{sec:osfund}
+
+Table~\ref{tab:osmap} maps each classical OS fundamental to its realization; the
+subsections elaborate the rest.
+
+\begin{table}[t]
+\centering\small
+\caption{Classical OS fundamentals and their realization in LUTOS.}
+\label{tab:osmap}
+\begin{tabular}{@{}p{3.7cm}p{4.1cm}p{4.9cm}@{}}
+\toprule
+\textbf{OS fundamental} & \textbf{Standard realization} & \textbf{LUTOS realization}\\
+\midrule
+Process / unit of work & process (instruction stream) & kernel task \emph{and} a
+  model object (Section~\ref{sec:object})\\
+Scheduling & timer-preemptive CFS/RR & cooperative round-robin + preemptible
+  accelerator scheduler\\
+System calls \& traps & \texttt{ecall}, trap vector & custom trap vector +
+  dispatch: model create/commit/serve\\
+Memory protection & MMU, page tables, rings & RISC-V PMP regions on a secure core\\
+Device management & drivers, MMIO, DMA, IRQ & LUTX CSR/MMIO + Wishbone DMA + IRQ
+  (Section~\ref{sec:hwos})\\
+Paging / virtualization & VM pages, page cache & model paging: overlay slots + LRU\\
+I/O \& observability & syslog, counters & UART telemetry from a hardware cycle timer\\
+Boot & firmware $\to$ loader $\to$ kernel & in-sim boot hop into the kernel image\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Processes and the round-robin scheduler}
+Kernel tasks are cooperative: each runs until it calls \texttt{proc\_yield()},
+whereupon the scheduler saves callee-saved registers and the stack pointer,
+selects the next ready task round-robin, and restores its context
+(Figure~\ref{fig:sched}). Stacks live in a DRAM arena. Yields are \emph{direct}
+calls, not routed through the trap handler, because a context switch inside a trap
+would corrupt the shared \texttt{mepc}; system calls are reserved for
+non-switching services.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\footnotesize, node distance=6mm]
+  \node[node2, fill=kern!15] (t0) {Task A\\(running)};
+  \node[node2, fill=lgrey, right=16mm of t0] (y) {\texttt{proc\_yield()}};
+  \node[node2, fill=kern!25, right=16mm of y] (sw) {scheduler:\\save ctx A\\pick next\\restore ctx B};
+  \node[node2, fill=kern!15, right=16mm of sw] (t1) {Task B\\(running)};
+  \draw[flow] (t0) -- (y); \draw[flow] (y) -- (sw); \draw[flow] (sw) -- (t1);
+  \draw[dflow] (t1.south) to[out=-60,in=-120] node[below,font=\scriptsize]
+      {later yield $\to$ ready queue} (t0.south);
+\end{tikzpicture}
+\caption{Cooperative round-robin context switch.}
+\label{fig:sched}
+\end{figure}
+
+\subsection{System calls, traps and interrupts}
+A task invokes a kernel service with \texttt{ecall}; the hardware vectors to the
+trap handler, which saves the frame, decodes \texttt{mcause}, dispatches on the
+syscall number (model create / commit / serve), and returns with \texttt{mret}
+after advancing \texttt{mepc} (Figure~\ref{fig:trap}). The \emph{same} vector
+handles \emph{interrupts} (the LUTX \texttt{done} line, the timer) and
+\emph{faults} (PMP access violations, used to prove isolation). Thus syscalls,
+device completion and protection faults all funnel through one mechanism ---
+the classic trap abstraction, here also carrying accelerator completion.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\footnotesize, node distance=5mm]
+  \node[node2, fill=soft!20] (u) {task:\\\texttt{ecall \#n}\\(or IRQ/fault)};
+  \node[node2, fill=kern!25, right=12mm of u] (v) {trap vector\\(\texttt{mtvec})};
+  \node[node2, fill=kern!15, right=12mm of v] (s) {save frame\\decode \texttt{mcause}};
+  \node[node2, fill=accel!15, right=12mm of s] (d) {dispatch:\\syscall / IRQ / fault};
+  \node[node2, fill=kern!15, below=9mm of d] (r) {advance \texttt{mepc}\\restore frame};
+  \node[node2, fill=soft!20, left=12mm of r] (ret) {\texttt{mret} $\to$\\resume};
+  \draw[flow] (u) -- (v); \draw[flow] (v) -- (s); \draw[flow] (s) -- (d);
+  \draw[flow] (d) -- (r); \draw[flow] (r) -- (ret); \draw[flow] (ret) -- (u);
+\end{tikzpicture}
+\caption{One trap vector serves system calls, device interrupts and protection
+faults.}
+\label{fig:trap}
+\end{figure}
+
+\subsection{I/O management on the FPGA}
+All I/O is memory-mapped. Three device classes matter. (i) \textbf{Console I/O}:
+the LiteX UART is a CSR peripheral; the kernel writes bytes to emit telemetry.
+(ii) \textbf{Time}: a free-running hardware timer (CSR) provides cycle-accurate
+timestamps for scheduling, LRU and telemetry. (iii) \textbf{Accelerator I/O}: the
+``I/O'' to LUTX is the descriptor-pointer handshake plus DMA of
+Section~\ref{sec:hwos} --- effectively block I/O whose ``transfer complete'' is
+the \texttt{done} interrupt. There is no filesystem or disk; the DRAM model store
+plays the role of backing store, and model paging (below) is the I/O-bound path.
+Because device registers and DRAM share the CPU address space, I/O is just loads,
+stores and DMA --- no driver indirection.
+
+\subsection{Memory management and PMP protection}
+LUTOS runs on the secure VexRiscv variant with RISC-V physical memory protection
+(PMP). The kernel programs a NAPOT PMP region denying a guarded range; a probe
+task that touches it faults through the trap vector, confirming \emph{enforcement}
+rather than mere configuration. The physical map (Table~\ref{tab:memmap}) fixes
+the kernel, the model arena, task stacks and the LUTX window; models and their
+working sets live in raw DRAM.
+
+\begin{table}[h]
+\centering\small
+\caption{Physical memory map (representative).}
+\label{tab:memmap}
+\begin{tabular}{@{}llp{6.2cm}@{}}
+\toprule
+\textbf{Region} & \textbf{Base} & \textbf{Contents}\\
+\midrule
+Main RAM / kernel     & \texttt{0x4000\_0000} & kernel \texttt{.text/.data/.bss}, boot\\
+Model arena (DRAM)    & \texttt{0x4080\_0000} & descriptors, params, momentum, overlays\\
+Task stacks (DRAM)    & \texttt{0x40C0\_0000} & per-task 16\,KiB stacks\\
+PMP deny region       & NAPOT                 & guarded range for the isolation probe\\
+LUTX CSR window       & \texttt{0xF000\_1000} & control/status registers (MMIO)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The accelerator scheduler: preemption and learning-awareness}
+\label{sec:accel}
+A training job is chunked at layer boundaries; between chunks the scheduler checks
+for a pending inference request and, if present, preempts training, serves the
+(near-instant) inference, and resumes. Because a partitioned context switch saves
+only sequencer state, fine preemption cuts inference tail latency $\sim$$9\times$
+at $\sim$$1\%$ throughput cost (Figure~\ref{fig:preempt}). The policy is
+\emph{learning-aware}: whenever validation accuracy improves it auto-commits a new
+version, so served accuracy rises version-by-version \emph{during} training.
+
+\subsection{Model paging}
+\label{sec:paging}
+The logic holds a few overlay \emph{slots}; the DRAM model store holds many
+models. A request for a non-resident model evicts the LRU slot and DMAs the
+requested truth tables in. Because the payload is $\sim$$2.4$\,KiB of truth tables,
+not a $\sim$$90$\,KiB partial bitstream, a page-in is $\sim$$32\times$ faster than
+partial reconfiguration (Figure~\ref{fig:deploy}); hit rate scales with slots as
+a cache does (Figure~\ref{fig:lru}).
+
+% ===========================================================================
+\section{Novelty and Uniqueness}
+\label{sec:novel}
+
+The novelty is the consistent reframing of OS abstractions around a trainable,
+logic-resident model. We argue it against a standard OS and against FPGA OSes.
+
+\subsection{Comparison with a standard operating system}
+\paragraph{Unit of work.} A standard OS schedules a \emph{process}; a model is
+data handed to a driver. LUTOS elevates the \emph{model} to a schedulable,
+nameable kernel object with its own lifecycle (Section~\ref{sec:object}).
+\paragraph{Scheduling.} Linux time-slices threads and cannot preempt a GPU kernel
+mid-flight. LUTOS preempts training at layer boundaries and treats ``accuracy
+improved'' as a scheduling event that auto-commits a version --- no commodity
+scheduler reasons about model quality.
+\paragraph{Files and versioning.} In Unix a model is an opaque blob and versioning
+is a user-space concern (Git, checkpoints). In LUTOS versions are immutable,
+kernel-managed objects, which is what makes concurrent serve-while-training safe.
+\paragraph{Paging.} A standard OS pages VM pages via an MMU; LUTOS has no MMU and
+pages \emph{compute kernels} (logic overlays) between logic and DRAM, with a
+recognizable page-cache structure (LRU, hit-rate-vs-capacity).
+\paragraph{Device management.} Commodity OSes keep accelerators behind thick
+drivers with coarse submit/complete semantics; LUTOS owns the accelerator's
+internal schedule and context-switches it by saving only sequencer state.
+\paragraph{Protection.} Rings+MMU become RISC-V PMP, demonstrated by a faulting
+probe. Table~\ref{tab:vsstd} summarizes.
+
+\begin{table}[h]
+\centering\small
+\caption{LUTOS vs.\ a standard (Unix/Linux-class) OS.}
+\label{tab:vsstd}
+\begin{tabular}{@{}p{3.3cm}p{5.0cm}p{5.0cm}@{}}
+\toprule
+\textbf{Concept} & \textbf{Standard OS} & \textbf{LUTOS}\\
+\midrule
+Unit of work & process / thread & model object + kernel task\\
+Scheduler signal & CPU time, priority & CPU time \emph{and model accuracy}\\
+Accelerator & opaque, non-preemptible via driver & preemptible at layer granularity\\
+Versioning & user space (Git, checkpoints) & kernel-managed immutable versions\\
+Paging & VM pages, MMU & model overlays (truth tables), no MMU\\
+Deploy a model & load file, run in framework & DMA truth tables into logic ($\mu$s)\\
+Protection & rings + MMU & RISC-V PMP\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Comparison with FPGA-deployable operating systems}
+\paragraph{RTOS on a soft core (FreeRTOS, Zephyr, $\mu$C/OS).} These schedule
+\emph{software} on a soft CPU while the fabric below is fixed at synthesis; they
+have no notion of a model object, model versioning, or learning-aware scheduling.
+LUTOS schedules the \emph{model}, which \emph{is} reconfigurable logic it reshapes
+at run time, and it trains that logic on-chip.
+\paragraph{Hardware-thread OSes (BORPH, ReconOS).} The closest prior art: BORPH
+treats a hardware design as a UNIX ``hardware process''~\cite{borph}; ReconOS
+unifies hardware and software threads under one multithreading
+model~\cite{reconos}. But their hardware thread is still instantiated by partial
+reconfiguration from a bitstream, is not itself trainable, and has no model
+versions or accuracy-driven scheduling. Where BORPH/ReconOS make \emph{a circuit}
+look like a process, LUTOS makes \emph{a trainable model} a first-class,
+versioned, preemptible object, swapped as data, not a bitstream.
+\paragraph{Partial-reconfiguration managers (ICAP/DFX, overlays).} These swap
+accelerators by loading partial bitstreams ($100\,\mu$s--ms, offline tool flow per
+variant). LUTOS avoids the configuration port: variants are truth tables in BRAM,
+switched by a $\sim$$2.4$\,KiB DMA ($\sim$$32\times$ faster), cheap enough to
+\emph{schedule} and \emph{page}. Table~\ref{tab:vsfpga} summarizes.
+
+\begin{table}[h]
+\centering\small
+\caption{LUTOS vs.\ FPGA-deployable operating systems.}
+\label{tab:vsfpga}
+\begin{tabular}{@{}p{3.0cm}p{2.9cm}p{3.0cm}p{3.5cm}@{}}
+\toprule
+\textbf{Property} & \textbf{RTOS on soft core} & \textbf{BORPH / ReconOS} & \textbf{LUTOS}\\
+\midrule
+Fabric at run time & fixed & reconfig.\ via bitstream & reshaped via truth-table DMA\\
+Reconfig.\ cost & n/a & $100\,\mu$s--ms (ICAP) & $\sim$$7\,\mu$s ($\sim$$32\times$)\\
+Run-time training & no & no & \textbf{yes} (on-chip SGD)\\
+Model as object & no & circuit-as-process & \textbf{model-as-object, versioned}\\
+Scheduling signal & CPU time & CPU/HW threads & CPU + \textbf{model accuracy}\\
+Accel.\ preemption & n/a & coarse & \textbf{layer-granular}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ===========================================================================
+\section{Evaluation}
+\label{sec:eval}
+
+All numbers are from cycle-accurate simulation (\texttt{litex\_sim}/Verilator,
+PMP-enabled VexRiscv, hardware cycle timer) and Yosys synthesis
+(\texttt{synth\_xilinx}, XC7A100T: $\sim$$63.4$k LUT6, $240$ DSP48, $4.86$\,Mb
+BRAM). There is no physical board; $F_{\max}$ and power are estimates at
+$100$\,MHz.
+
+\paragraph{Accuracy and the discretization gap.} The relaxed network reaches
+$95.1\%$ and the deployed discrete network $93.9\%$ (Table~\ref{tab:acc}). The
+accuracy levers are thermometer input coding and \emph{sigmoid sharpness
+annealing} --- training with $q=\sigma(\beta w)$ and ramping $\beta$ so the
+relaxed net converges onto the discrete net. Figure~\ref{fig:anneal} shows the
+effect: the relaxed/discrete gap narrows to $\sim$$0.6$\,pp as $\beta$ rises.
+Neither lever changes the neuron fan-in ($k{=}2$) or the inference datapath, so
+both cost \emph{zero} inference latency; the remaining ceiling is relaxed-model
+capacity, not discretization.
+
+\begin{table}[h]
+\centering\small
+\caption{MNIST accuracy.}
+\label{tab:acc}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Configuration} & \textbf{Relaxed} & \textbf{Discrete} & \textbf{Drop}\\
+\midrule
+full, thermometer + sharpness annealing & $94.5$--$95.1\%$ & $\mathbf{93.9\%}$ & $0.6$--$1.3$\,pp\\
+full, single-threshold input & $94.6\%$ & $92.9\%$ & $1.7$\,pp\\
+scaled ($196{\to}512,512,500$) & $82.0\%$ & $80.6\%$ & $1.4$\,pp\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.72\linewidth]{fig_annealing.pdf}
+\caption{Sharpness annealing. As $\beta$ (dashed) rises, the discrete accuracy
+climbs toward the relaxed accuracy and the gap (shaded) closes to $\sim$$0.6$\,pp;
+the residual limit is the relaxed ceiling, not discretization.}
+\label{fig:anneal}
+\end{figure}
+
+\paragraph{Inference latency.} Binary inference is $1$ LUT6 / $0$ DSP per neuron,
+so the minimum latency is the hardwired pipeline depth --- one cycle per layer,
+$4$ cycles ($\sim$$40$\,ns) for the full model, $\sim$$12000\times$ a software
+baseline (Figure~\ref{fig:lat}). The shared overlay engine still serves at
+$\sim$$1.3\,\mu$s.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.66\linewidth]{fig_infer_latency.pdf}
+\caption{Per-image inference latency (log scale): software vs.\ the LUTX overlay
+engine vs.\ the hardwired pipeline.}
+\label{fig:lat}
+\end{figure}
+
+\paragraph{Model deployment vs.\ bitstream reconfiguration.} A model swap DMAs
+$\sim$$2.4$\,KiB of truth tables ($\sim$$7\,\mu$s) versus a $\sim$$90$\,KiB partial
+bitstream through ICAP ($\sim$$225\,\mu$s) --- the $\sim$$32\times$ that makes
+paging viable (Figure~\ref{fig:deploy}).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.58\linewidth]{fig_deploy.pdf}
+\caption{Model deploy/swap time (log scale): partial bitstream vs.\ truth-table
+DMA.}
+\label{fig:deploy}
+\end{figure}
+
+\paragraph{Scheduling: preemption granularity.} Finer preemption cuts inference
+tail latency from $180$k to $20$k cycles ($\sim$$9\times$) as the preemption point
+moves from run-to-completion to a layer boundary, at near-constant throughput
+(Figure~\ref{fig:preempt}).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.66\linewidth]{fig_preemption.pdf}
+\caption{Inference tail latency vs.\ preemption granularity (E5).}
+\label{fig:preempt}
+\end{figure}
+
+\paragraph{Context-switch cost vs.\ tick rate.} The accelerator context switch
+costs $202$ cycles (partitioned BRAM) or $13894$ cycles (shared + spill). At a
+given scheduler tick rate the induced overhead is
+$\text{cost}\times f_{\text{tick}}/f_{\text{clk}}$; Figure~\ref{fig:tick} plots it
+against tick rate at $100$\,MHz. Partitioned switching stays below $2\%$ even at a
+$10$\,kHz tick, whereas spill-based switching saturates near $1$\,kHz --- which is
+why LUTOS partitions BRAM and can afford fine-grained preemption.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.68\linewidth]{fig_ctxswitch_tick.pdf}
+\caption{Scheduler tick rate vs.\ accelerator context-switch overhead (log--log),
+for partitioned vs.\ spill-based context save (E6).}
+\label{fig:tick}
+\end{figure}
+
+\paragraph{Model paging.} With an LRU policy the page-in hit rate rises with
+overlay slots exactly as a cache would: $0\%$, $41\%$, $75\%$ for $S=1,2,3$ over a
+three-model hot-request pattern (Figure~\ref{fig:lru}).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.58\linewidth]{fig_paging_lru.pdf}
+\caption{Model-paging hit rate vs.\ overlay slots $S$ under LRU (E9).}
+\label{fig:lru}
+\end{figure}
+
+\paragraph{Synthesis / utilization.} Per-element cost (Table~\ref{tab:synth})
+confirms the asymmetry: inference is nearly free, training is DSP-bound (the
+backward PE's $\sim$$60$ DSPs cap a shared array at $P{\approx}4$ in the $240$-DSP
+budget). The full training state ($\sim$$3.3$\,Mb) fits device BRAM.
+
+\begin{table}[h]
+\centering\small
+\caption{Per-element synthesis (Yosys \texttt{synth\_xilinx}, XC7A100T).}
+\label{tab:synth}
+\begin{tabular}{@{}lccl@{}}
+\toprule
+\textbf{Block} & \textbf{LUT} & \textbf{DSP48} & \textbf{Role}\\
+\midrule
+Binary inference PE      & $1$      & $0$  & serving (nearly free)\\
+Forward PE + sigmoid ROM & $\sim$$2242$ & $10$ & relaxed forward (training)\\
+Backward PE              & $\sim$$2494$ & $60$ & gradients (training)\\
+SGD+momentum update      & $\sim$$232$  & $4$  & optimizer\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ===========================================================================
+\section{Implementation and Verification}
+\label{sec:verif}
+
+LUTOS is verified at five levels, each checked against the one below
+(Table~\ref{tab:verif}). The fixed-point golden model is the arithmetic source of
+truth; the RTL is bit-exact against it over thousands of random inputs ($11$
+cocotb/Verilator tests), and the kernel runs end-to-end in cycle-accurate
+simulation on the secure core.
+
+\begin{table}[h]
+\centering\small
+\caption{Verification levels.}
+\label{tab:verif}
+\begin{tabular}{@{}cll@{}}
+\toprule
+\textbf{Level} & \textbf{What} & \textbf{Guarantees}\\
+\midrule
+L0 & PyTorch float reference & accuracy ceiling\\
+L1 & bit-exact fixed-point golden (NumPy) & arithmetic contract; gradients vs autograd\\
+L2 & functional CSR emulator + kernel & descriptor/DMA/hot-swap semantics\\
+L3 & cocotb/Verilator RTL ($11$ tests) & RTL bit-exact vs golden\\
+L4 & Yosys synthesis (XC7A100T) & utilization, feasibility\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ===========================================================================
+\section{Limitations and Future Work}
+\label{sec:limits}
+
+All results are from simulation and synthesis; there is no physical FPGA, so
+$F_{\max}$, power and real DRAM/I/O timing remain future work (times assume
+$100$\,MHz; the software baseline is an instruction-count estimate). The on-chip
+training \emph{datapath} is complete and verified bit-exact, but a full
+from-scratch training run to convergence has only been done in the offline
+reference --- running it through the cycle-accurate simulator is impractically
+slow without a board, and the fixed-point SGD path trails the float Adam ceiling
+until a power-of-two Adam approximation and loss-scale tuning are added. Reaching
+$96\%$ discretized accuracy appears to need wider layers or learnable/coverage-aware
+wiring (both free for minimum inference latency) rather than deeper input coding,
+since the discretization gap is already $\sim$$0.6$\,pp. Finally, LUTOS runs in a
+single M-mode domain with PMP; user-mode isolation, timer-preemptive CPU
+scheduling and model checkpoint/restore are natural extensions.
+
+% ===========================================================================
+\section{Conclusion}
+\label{sec:concl}
+
+LUTOS shows what an operating system looks like when the trained model, not the
+program, is the first-class citizen. Representing models as LUT networks whose
+parameters discretize into truth tables turns model deployment into a memory-speed
+data transfer and model management into kernel services: models are created,
+trained on-chip, versioned by commit, scheduled with a learning-aware preemptive
+policy, isolated by PMP, and paged between a logic overlay and a DRAM store ---
+all over a memory-mapped control plane and a shared-DRAM data plane that make the
+accelerator a visible, schedulable OS resource rather than an opaque coprocessor.
+Each mechanism reuses a classical OS fundamental but gives it a learning-aware,
+FPGA-native form found in neither commodity nor prior FPGA operating systems. The
+prototype reaches $93.9\%$ discretized MNIST accuracy at $\sim$$40$\,ns minimum
+inference latency and $1$ LUT6 per neuron, with a model hot-swap $\sim$$32\times$
+faster than partial reconfiguration, verified from PyTorch through RTL to a kernel
+booting on a RISC-V soft core. The remaining step is physical bring-up, where the
+on-chip training path can finally run to convergence at hardware speed.
+
+% ===========================================================================
+\begin{thebibliography}{9}
+\small
+\bibitem{logicnets} Y.~Umuroglu, Y.~Akhauri, N.~J.~Fraser, M.~Blott.
+  ``LogicNets: Co-Designed Neural Networks and Circuits for Extreme-Throughput
+  Applications.'' \emph{FPL}, 2020.
+\bibitem{lutnet} E.~Wang, J.~J.~Davis, P.~Y.~K.~Cheung, G.~A.~Constantinides.
+  ``LUTNet: Rethinking Inference in FPGA Soft Logic.'' \emph{FCCM}, 2019.
+\bibitem{dwn} A.~Bacellar et al. ``Differentiable Weightless Neural Networks.''
+  \emph{ICML}, 2024.
+\bibitem{borph} H.~K.-H.~So and R.~Brodersen. ``A Unified Hardware/Software
+  Runtime Environment for FPGA-Based Reconfigurable Computers using BORPH.''
+  \emph{ACM TECS}, 2008.
+\bibitem{reconos} A.~Agne et al. ``ReconOS: An Operating System Approach for
+  Reconfigurable Computing.'' \emph{IEEE Micro}, 2014.
+\bibitem{litex} F.~Kermarrec et al. ``LiteX: a soft-core and SoC builder
+  framework.'' \url{https://github.com/enjoy-digital/litex}.
+\bibitem{vexriscv} C.~Papon. ``VexRiscv: a 32-bit RISC-V CPU in SpinalHDL.''
+  \url{https://github.com/SpinalHDL/VexRiscv}.
+\bibitem{riscvpriv} A.~Waterman, K.~Asanovi\'c (eds.). ``The RISC-V Instruction
+  Set Manual, Volume II: Privileged Architecture.''
+\end{thebibliography}
+
+\end{document}
