@@ -1,0 +1,67 @@
+[L0] config=full neurons=8000 inputs=784 epochs=20 bs=100 opt=adam lr=0.01 tau=4.0
+  ep0 step  200  loss=1.5897
+  ep0 step  400  loss=0.7145
+[L0] epoch 0: val(relaxed)=84.24%  (4.0s)
+  ep1 step  200  loss=0.4565
+  ep1 step  400  loss=0.3555
+[L0] epoch 1: val(relaxed)=88.30%  (8.7s)
+  ep2 step  200  loss=0.5215
+  ep2 step  400  loss=0.3395
+[L0] epoch 2: val(relaxed)=90.30%  (14.4s)
+  ep3 step  200  loss=0.3160
+  ep3 step  400  loss=0.2694
+[L0] epoch 3: val(relaxed)=91.06%  (20.3s)
+  ep4 step  200  loss=0.1839
+  ep4 step  400  loss=0.2402
+[L0] epoch 4: val(relaxed)=91.92%  (26.4s)
+  ep5 step  200  loss=0.2947
+  ep5 step  400  loss=0.1915
+[L0] epoch 5: val(relaxed)=92.16%  (32.4s)
+  ep6 step  200  loss=0.3057
+  ep6 step  400  loss=0.1746
+[L0] epoch 6: val(relaxed)=92.64%  (38.4s)
+  ep7 step  200  loss=0.2559
+  ep7 step  400  loss=0.2088
+[L0] epoch 7: val(relaxed)=92.98%  (44.5s)
+  ep8 step  200  loss=0.3146
+  ep8 step  400  loss=0.1929
+[L0] epoch 8: val(relaxed)=93.00%  (50.8s)
+  ep9 step  200  loss=0.1572
+  ep9 step  400  loss=0.2157
+[L0] epoch 9: val(relaxed)=93.22%  (57.8s)
+  ep10 step  200  loss=0.1619
+  ep10 step  400  loss=0.1313
+[L0] epoch 10: val(relaxed)=93.36%  (64.5s)
+  ep11 step  200  loss=0.2241
+  ep11 step  400  loss=0.2116
+[L0] epoch 11: val(relaxed)=93.32%  (71.0s)
+  ep12 step  200  loss=0.1025
+  ep12 step  400  loss=0.2726
+[L0] epoch 12: val(relaxed)=93.52%  (77.6s)
+  ep13 step  200  loss=0.1727
+  ep13 step  400  loss=0.2105
+[L0] epoch 13: val(relaxed)=93.48%  (84.1s)
+  ep14 step  200  loss=0.2618
+  ep14 step  400  loss=0.1961
+[L0] epoch 14: val(relaxed)=93.64%  (90.7s)
+  ep15 step  200  loss=0.1818
+  ep15 step  400  loss=0.1369
+[L0] epoch 15: val(relaxed)=93.76%  (97.0s)
+  ep16 step  200  loss=0.1411
+  ep16 step  400  loss=0.1999
+[L0] epoch 16: val(relaxed)=93.74%  (102.3s)
+  ep17 step  200  loss=0.1249
+  ep17 step  400  loss=0.1702
+[L0] epoch 17: val(relaxed)=93.70%  (108.5s)
+  ep18 step  200  loss=0.1902
+  ep18 step  400  loss=0.1998
+[L0] epoch 18: val(relaxed)=93.84%  (114.2s)
+  ep19 step  200  loss=0.0959
+  ep19 step  400  loss=0.1257
+[L0] epoch 19: val(relaxed)=94.00%  (119.5s)
+
+=== Phase 0 results (L0 float reference) ===
+  relaxed  test accuracy : 94.64%
+  discrete test accuracy : 92.94%
+  discretization drop    : 1.70 pp
+saved params -> eval/results/full_l0_params.npz
