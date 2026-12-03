@@ -20,9 +20,9 @@ into service in microseconds, while the kernel preempts training to keep inferen
   baseline. The shared overlay engine serves any paged-in model at ~1.3 µs.
 - **Trains on-chip.** A real fixed-point datapath (backward pass + SGD with momentum,
   Q0.16 activations / Q4.12 params, stochastic rounding) runs on the SoC under kernel
-  control — weights and momentum evolve in hardware, not in a model.
+  control weights and momentum evolve in hardware, not in a model.
 - **Models are kernel objects.** Create, train, commit a version, serve, checkpoint,
-  and page — all through syscalls. The accelerator scheduler preempts training for
+  and page all through syscalls. The accelerator scheduler preempts training for
   inference and auto-commits improved versions as training progresses.
 - **Isolated and observable.** PMP enforces memory isolation on a secure VexRiscv core;
   UART telemetry reports real cycle counts.
@@ -50,12 +50,12 @@ interpolation over the two inputs. Discretizing (truth value = 1 iff weight ≥ 
 the trained neuron into a 4-bit truth table. Sparse 2-input wiring between layers is
 fixed from a seed. A float PyTorch model (`model/reference/`) establishes the accuracy
 ceiling; a bit-exact fixed-point model (`model/golden/`) is the arithmetic contract the
-hardware must reproduce — its hand-derived gradients match PyTorch autograd at cosine
+hardware must reproduce its hand-derived gradients match PyTorch autograd at cosine
 0.9999–1.0000.
 
 **The accelerator (LUTX).** Synthesizable Verilog (`hw/lutx/rtl/`) implements the
-datapath as processing elements — sigmoid ROM, relaxed forward, backward (input and
-parameter gradients), SGD+momentum update, and binary inference — each matched
+datapath as processing elements sigmoid ROM, relaxed forward, backward (input and
+parameter gradients), SGD+momentum update, and binary inference each matched
 **bit-exact against the golden model** over thousands of random inputs. Layer engines
 stream many neurons through a shared PE with BRAM banks, a sequencer, and a scatter-add
 gradient path. Two DMA/CSR tops wrap it: `lutx_infer_top` parses a model descriptor from
