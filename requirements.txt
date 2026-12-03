@@ -1,0 +1,29 @@
+# LUTOS Python dependencies (Python 3.11+; developed on 3.13)
+#
+#   pip install -r requirements.txt
+#
+# Covers the model (L0/L1), export, emulator, Renode bridge, cocotb RTL tests
+# and report figures. MNIST is bundled in data/mnist, so torchvision is optional.
+
+# Models, training, export, emulator (L0, L1, L2)
+numpy>=1.26
+torch>=2.2
+
+# RTL tests (L3): hw/lutx/tests uses cocotb_tools.runner, which needs cocotb 2.x.
+# cocotb 2.x also needs Verilator >= 5.036 on PATH (the repo was built with 5.052).
+cocotb>=2.0
+pytest>=8.0
+
+# Report figures (eval/make_report_figures.py)
+matplotlib>=3.8
+
+# ---------------------------------------------------------------------------
+# Not installed by pip, needed for the SoC / kernel / synthesis steps:
+#
+#   LiteX + Migen + VexRiscv (hw/soc, litex_sim runs): install with
+#     curl -O https://raw.githubusercontent.com/enjoy-digital/litex/master/litex_setup.py
+#     python3 litex_setup.py --init --install --config=standard
+#
+#   System tools: Verilator >= 5.036, Yosys (synth_xilinx),
+#   RISC-V GCC (rv32ima_zicsr / ilp32) for kernel/fw, optionally Renode 1.17+.
+# ---------------------------------------------------------------------------
