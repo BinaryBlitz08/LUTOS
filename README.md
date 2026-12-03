@@ -3,10 +3,10 @@
 **A learning-aware operating system for on-FPGA LUT-network training and inference.**
 
 LUTOS runs on a RISC-V soft-core FPGA SoC and treats neural models as first-class,
-versioned, preemptible kernel objects — created, trained, checkpointed, paged, and
+versioned, preemptible kernel objects created, trained, checkpointed, paged, and
 served under OS control. The models are *LUT networks*: each neuron is a soft
 2-input lookup table whose trained parameters discretize directly into a 4-bit
-truth table. A model swap is therefore a DMA of truth tables into a logic overlay —
+truth table. A model swap is therefore a DMA of truth tables into a logic overlay
 reconfiguration at **memory speed**, not bitstream speed — and inference is pure
 Boolean logic: **1 LUT6, 0 DSP per neuron**.
 
@@ -16,7 +16,7 @@ into service in microseconds, while the kernel preempts training to keep inferen
 ## What it does
 
 - **Inference at ~40 ns.** A hardwired 4-layer model classifies MNIST in 4 clock
-  cycles (~40 ns @100 MHz, ~100 M img/s) — about **12000×** a software bit-sliced
+  cycles (~40 ns @100 MHz, ~100 M img/s) about **12000×** a software bit-sliced
   baseline. The shared overlay engine serves any paged-in model at ~1.3 µs.
 - **Trains on-chip.** A real fixed-point datapath (backward pass + SGD with momentum,
   Q0.16 activations / Q4.12 params, stochastic rounding) runs on the SoC under kernel
@@ -70,13 +70,13 @@ updates weights in place.
 **The kernel (LUTOS).** A small kernel (`kernel/`) boots on the secure VexRiscv core and
 makes models into managed objects:
 
-- **Model manager** — lifecycle, versioning, and a DRAM-resident descriptor per model.
-- **Syscalls** — a custom trap vector and `ecall` dispatch for model create / commit /
+- **Model manager** lifecycle, versioning, and a DRAM-resident descriptor per model.
+- **Syscalls** a custom trap vector and `ecall` dispatch for model create / commit /
   serve.
-- **Scheduler** — a cooperative round-robin process scheduler, plus an **accelerator
+- **Scheduler** a cooperative round-robin process scheduler, plus an **accelerator
   scheduler** that preempts training at layer boundaries for low-latency inference and
   auto-commits improved versions (learning-aware policy).
-- **Model paging** — overlay slots with LRU eviction, so more models than fit in logic
+- **Model paging** overlay slots with LRU eviction, so more models than fit in logic
   can be served, swapping at truth-table (not bitstream) cost.
 - **Isolation & telemetry** — PMP-enforced memory isolation and real-cycle UART tracing.
 
@@ -84,11 +84,11 @@ makes models into managed objects:
 
 Every number is tagged with the level it was measured at:
 
-- **L0** — PyTorch float reference.
-- **L1** — NumPy bit-exact fixed-point golden model (full MNIST training).
-- **L2** — functional CSR-level emulator and the kernel running against it.
-- **L3** — cocotb/Verilator RTL tests (11 tests, bit-exact vs golden).
-- **L4** — Yosys `synth_xilinx` synthesis for the Digilent Arty A7-100T (XC7A100T).
+- **L0** PyTorch float reference.
+- **L1** NumPy bit-exact fixed-point golden model (full MNIST training).
+- **L2** functional CSR-level emulator and the kernel running against it.
+- **L3** cocotb/Verilator RTL tests (11 tests, bit-exact vs golden).
+- **L4** Yosys `synth_xilinx` synthesis for the Digilent Arty A7-100T (XC7A100T).
 
 Results are from simulation and synthesis. Physical-FPGA bring-up — Fmax, power, and
 real DRAM/I/O timing — needs Vivado and a board, and is the natural next step; time
