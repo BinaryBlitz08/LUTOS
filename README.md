@@ -7,7 +7,7 @@ versioned, preemptible kernel objects created, trained, checkpointed, paged, and
 served under OS control. The models are *LUT networks*: each neuron is a soft
 2-input lookup table whose trained parameters discretize directly into a 4-bit
 truth table. A model swap is therefore a DMA of truth tables into a logic overlay
-reconfiguration at **memory speed**, not bitstream speed — and inference is pure
+reconfiguration at **memory speed**, not bitstream speed and inference is pure
 Boolean logic: **1 LUT6, 0 DSP per neuron**.
 
 The result is a machine where a model can be trained on-chip, versioned, and hot-swapped
